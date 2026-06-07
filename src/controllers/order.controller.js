@@ -1,44 +1,74 @@
 const pool = require('../db')
 
-// get all orders for the logged in user
+// get all orders for the logged in user — Fixed N+1 Query bug using a JOIN
 const getOrderHistory = async (req, res) => {
   try {
     const userId = req.user.userId
 
-    // fetch all orders for this user
-    const ordersResult = await pool.query(
-      'SELECT * FROM orders WHERE user_id = $1 ORDER BY created_at DESC',
-      [userId]
-    )
+    // Fetch all contextually linked data in a single SQL round-trip
+    const query = `
+      SELECT 
+        o.id AS order_id, 
+        o.total_amount, 
+        o.discount, 
+        o.shipping_address, 
+        o.status, 
+        o.created_at,
+        oi.id AS item_id,
+        oi.product_id,
+        oi.product_name,
+        oi.product_price,
+        oi.quantity,
+        oi.unit_price,
+        p.image_url
+      FROM orders o
+      LEFT JOIN order_items oi ON oi.order_id = o.id
+      LEFT JOIN products p ON p.id = oi.product_id
+      WHERE o.user_id = $1
+      ORDER BY o.created_at DESC
+    `
 
-    const orders = ordersResult.rows
+    const result = await pool.query(query, [userId])
+    
+    // Efficiently format the flat table rows into structured nested objects
+    const ordersMap = {}
 
-    // now we need to get the items for each order
-    for (const order of orders) {
-      const itemsResult = await pool.query(
-        'SELECT * FROM order_items WHERE order_id = $1',
-        [order.id]
-      )
-
-      const items = []
-
-      // get product details for each item in the order
-      for (const item of itemsResult.rows) {
-        const productResult = await pool.query(
-          'SELECT id, name, price, image_url FROM products WHERE id = $1',
-          [item.product_id]
-        )
-
-        items.push({
-          ...item,
-          product: productResult.rows[0] || null,
-        })
+    result.rows.forEach(row => {
+      // If we haven't seen this order ID yet, initialize its entry
+      if (!ordersMap[row.order_id]) {
+        ordersMap[row.order_id] = {
+          id: row.order_id,
+          total_amount: row.total_amount,
+          discount: row.discount,
+          shipping_address: row.shipping_address,
+          status: row.status,
+          created_at: row.created_at,
+          items: []
+        }
       }
 
-      order.items = items
-    }
+      // Append item arrays if order items are linked to the row entry
+      if (row.item_id) {
+        ordersMap[row.order_id].items.push({
+          id: row.item_id,
+          order_id: row.order_id,
+          product_id: row.product_id,
+          product_name: row.product_name,
+          product_price: row.product_price,
+          quantity: row.quantity,
+          unit_price: row.unit_price,
+          product: {
+            id: row.product_id,
+            name: row.product_name,
+            price: row.product_price,
+            image_url: row.image_url
+          }
+        })
+      }
+    })
 
-    res.json({ orders })
+    // Transform map collection into an indexed object response array matching standard client structures
+    res.json({ orders: Object.values(ordersMap) })
   } catch (err) {
     console.error('getOrderHistory error:', err.message)
     res.status(500).json({ error: 'Failed to fetch order history' })
