@@ -55,5 +55,21 @@ const getProductById = async (req, res) => {
     res.status(500).json({ error: 'Failed to fetch product' })
   }
 }
+// Secure parameterised routing
+
+const searchProducts = async (req, res) => {
+  try {
+    const searchTerm = req.query.search ? `%${req.query.search}%` : '%';
+    const query = {
+      text: 'SELECT * FROM products WHERE name LIKE $1',
+      values: [searchTerm],
+    };
+    
+    const { rows } = await db.query(query.text, query.values);
+    return res.json(rows);
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+};
 
 module.exports = { getProducts, getProductById }
