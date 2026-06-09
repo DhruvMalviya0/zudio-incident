@@ -1,8 +1,13 @@
 const pool = require('../db')
+const { sendError, sendSuccess } = require('../utils/api-response')
 
 const checkout = async (req, res) => {
-  // Acquire a dedicated client from the pool to handle the transaction safely
   const client = await pool.connect()
+
+  const rollbackAndRespond = async (statusCode, payload) => {
+    await client.query('ROLLBACK')
+    return sendError(res, statusCode, payload.error.code, payload.error.message, payload.error.details)
+  }
 
   try {
     const userId = req.user.userId
@@ -10,110 +15,137 @@ const checkout = async (req, res) => {
 
     // items should be an array of { productId, quantity }
     if (!items || items.length === 0) {
-      client.release()
-      return res.status(400).json({ error: 'Cart is empty' })
+      return sendError(res, 400, 'VALIDATION_ERROR', 'Cart is empty')
     }
 
     if (!shippingAddress) {
-      client.release()
-      return res.status(400).json({ error: 'Shipping address is required' })
+      return sendError(res, 400, 'VALIDATION_ERROR', 'Shipping address is required')
     }
 
-    // Start database transaction
     await client.query('BEGIN')
+
+    const normalizedItems = new Map()
+
+    for (const item of items) {
+      if (!item.productId || !Number.isInteger(item.quantity) || item.quantity <= 0) {
+        await client.query('ROLLBACK')
+        return sendError(res, 400, 'VALIDATION_ERROR', 'Invalid cart item quantity')
+      }
+
+      const currentQuantity = normalizedItems.get(item.productId) || 0
+      normalizedItems.set(item.productId, currentQuantity + item.quantity)
+    }
+
+    const productIds = Array.from(normalizedItems.keys())
+    const productResult = await client.query(
+      'SELECT id, name, price, stock FROM products WHERE id = ANY($1::int[]) FOR UPDATE',
+      [productIds]
+    )
+
+    if (productResult.rows.length !== productIds.length) {
+      const foundProductIds = new Set(productResult.rows.map((product) => product.id))
+      const missingProductId = productIds.find((productId) => !foundProductIds.has(productId))
+
+      return rollbackAndRespond(404, {
+        error: {
+          code: 'PRODUCT_NOT_FOUND',
+          message: `Product ${missingProductId} not found`,
+        },
+      })
+    }
+
+    const productsById = new Map(productResult.rows.map((product) => [product.id, product]))
 
     let totalAmount = 0
     const cartItems = []
 
-    // 1. Fetch, validate, and track item totals
-    for (const item of items) {
-      const productResult = await client.query(
-        'SELECT id, name, price, stock FROM products WHERE id = $1',
-        [item.productId]
-      )
+    for (const [productId, quantity] of normalizedItems.entries()) {
+      const product = productsById.get(productId)
 
-      if (productResult.rows.length === 0) {
-        await client.query('ROLLBACK')
-        client.release()
-        return res.status(404).json({ error: `Product ${item.productId} not found` })
+      if (product.stock < quantity) {
+        return rollbackAndRespond(400, {
+          error: {
+            code: 'INSUFFICIENT_STOCK',
+            message: `Insufficient stock for ${product.name}`,
+          },
+        })
       }
 
-      const product = productResult.rows[0]
-
-      if (product.stock < item.quantity) {
-        await client.query('ROLLBACK')
-        client.release()
-        return res.status(400).json({ error: `Insufficient stock for ${product.name}` })
-      }
-
-      totalAmount += parseFloat(product.price) * item.quantity
-      cartItems.push({ ...item, product })
+      totalAmount += parseFloat(product.price) * quantity
+      cartItems.push({ productId, quantity, product })
     }
 
     let discount = 0
 
-    // 2. Fix Double Discount: Handle coupon verification atomically
+    // validate and apply coupon if provided
     if (couponCode) {
       const couponResult = await client.query(
-        'UPDATE coupons SET used = true WHERE code = $1 AND used = false AND expires_at > NOW() RETURNING discount_amount',
+        'SELECT * FROM coupons WHERE code = $1 FOR UPDATE',
         [couponCode]
       )
 
       if (couponResult.rows.length === 0) {
         await client.query('ROLLBACK')
-        client.release()
-        return res.status(400).json({ error: 'Invalid or expired coupon' })
+        return sendError(res, 400, 'COUPON_INVALID', 'Invalid or expired coupon')
       }
 
-      discount = parseFloat(couponResult.rows[0].discount_amount)
+      const coupon = couponResult.rows[0]
+
+      if (coupon.used || new Date(coupon.expires_at) <= new Date()) {
+        await client.query('ROLLBACK')
+        return sendError(res, 400, 'COUPON_INVALID', 'Invalid or expired coupon')
+      }
+
+      discount = parseFloat(coupon.discount_amount)
+      totalAmount = Math.max(0, totalAmount - discount)
+
+      await client.query('UPDATE coupons SET used = true WHERE id = $1', [coupon.id])
     }
 
-    // Deduct discount from total
-    totalAmount = Math.max(0, totalAmount - discount)
-
-    // 3. Create the single order record
     const orderResult = await client.query(
       'INSERT INTO orders (user_id, total_amount, discount, shipping_address, status) VALUES ($1, $2, $3, $4, $5) RETURNING *',
       [userId, totalAmount, discount, shippingAddress, 'pending']
     )
+
     const order = orderResult.rows[0]
 
-    // 4. Insert order items and atomically decrement stock within the transaction
     for (const item of cartItems) {
-      // Insert item log
       await client.query(
-        'INSERT INTO order_items (order_id, product_id, product_name, product_price, quantity, unit_price) VALUES ($1, $2, $3, $4, $5, $6)',
-        [order.id, item.productId, item.product.name, item.product.price, item.quantity, item.product.price]
+        'INSERT INTO order_items (order_id, product_id, unit_price_at_purchase, quantity) VALUES ($1, $2, $3, $4)',
+        [order.id, item.productId, item.product.price, item.quantity]
       )
+    }
 
-      // Fix Stock Decrement: Ensure stock never goes negative by appending "AND stock >= $1"
-      const stockUpdateResult = await client.query(
-        'UPDATE products SET stock = stock - $1 WHERE id = $2 AND stock >= $1 RETURNING stock',
+    for (const item of cartItems) {
+      const stockUpdate = await client.query(
+        'UPDATE products SET stock = stock - $1 WHERE id = $2 AND stock >= $1 RETURNING id, stock',
         [item.quantity, item.productId]
       )
 
-      // If no row was updated, someone else bought the stock in a racing thread
-      if (stockUpdateResult.rows.length === 0) {
-        throw new Error(`Inventory race condition caught: Insufficient stock for ${item.product.name}`)
+      if (stockUpdate.rows.length === 0) {
+        await client.query('ROLLBACK')
+        return sendError(res, 400, 'INSUFFICIENT_STOCK', `Insufficient stock for ${item.product.name}`)
       }
     }
 
-    // Everything checks out perfectly. Commit all database actions at once.
     await client.query('COMMIT')
-    client.release()
 
-    return res.status(201).json({
+    return sendSuccess(res, 201, {
       message: 'Order placed successfully',
       order,
+      items: cartItems.map((item) => ({
+        productId: item.productId,
+        quantity: item.quantity,
+        unitPriceAtPurchase: item.product.price,
+      })),
       discount,
     })
-
   } catch (err) {
-    // Fail-safe: Any single error rolls back the entire execution block cleanly
-    await client.query('ROLLBACK')
-    client.release()
     console.error('checkout error:', err.message)
-    res.status(500).json({ error: 'Checkout failed' })
+    await client.query('ROLLBACK')
+    return sendError(res, 500, 'CHECKOUT_FAILED', 'Checkout failed')
+  } finally {
+    client.release()
   }
 }
 
