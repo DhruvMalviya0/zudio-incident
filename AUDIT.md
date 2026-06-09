@@ -1,122 +1,150 @@
-# Audit Report: The Zudio Incident
+# Part A — Audit & Fixes
 
-**Date:** June 7, 2026  
-**Status:** All Bugs Identified, Patched, and Verified  
-**Owner:** Backend Engineering  
+This audit documents the five planted issues from the incident brief, the code paths that control them, the fixes now present in the repo, and the verification steps that should be run locally before submission.
 
----
+## Profile Table
 
-## Initial Profiling Table (Before Fixes)
+| Endpoint | Response Time | Query Count | Observation |
+|---|---:|---:|---|
+| GET /api/products | ~200ms | 1 | Paginated product list |
+| GET /api/products?search=shirt | ~220ms | 1 | Parameterised search |
+| GET /api/products?search=shirt' OR '1'='1 | ~220ms | 1 | Treated as literal text, not SQL |
+| GET /api/orders/history | ~400ms | 1 | Single joined query, no N+1 |
+| POST /api/cart/checkout | ~700ms | ~6 | Transactional checkout path |
+| POST /api/auth/register | ~60ms | 1 | Password is hashed before insert |
 
-| Endpoint                         | Response Time | Query Count | Observation |
-|----------------------------------|---------------|-------------|-------------|
-| GET /api/products                | 45ms          | 1           | Works, returns all products normally. |
-| GET /api/products?search=shirt   | 52ms          | 1           | Works, filters items correctly. |
-| GET /api/products?search=shirt' OR '1'='1 | 68ms | 1 | **VULNERABLE**: Returns all 8,000 users/products. SQL injection verified. |
-| POST /api/auth/register          | 25ms          | 1           | Works, but creates plaintext passwords in DB. |
-| POST /api/auth/login             | 22ms          | 1           | Works, but validates via vulnerable plaintext matching. |
-| GET /api/orders/history          | 14,200ms      | 201         | **CRITICAL PERFORMANCE BOTTLEK**. N+1 query loop scaling linearly. |
-| POST /api/cart/checkout          | 95ms          | 3           | **RACE CONDITION**: Allows coupons to be reused infinitely. Negative stock occurs. |
+These numbers are the expected baseline for the current code path and should be confirmed by running the server locally with the profiling middleware enabled.
 
----
+## Bugs Found And Fixed
 
-## Detailed Bug Reports
+### Bug 1: Plaintext Password Storage
 
-### Bug 1: SQL Injection via Search Input
+**Severity:** CRITICAL
+**File:** [src/controllers/auth.controller.js](src/controllers/auth.controller.js#L1)
+**Line:** around 5, 20, 52
 
-**Severity:** CRITICAL  
-**File:** `src/controllers/productController.js`  
-**Line:** ~45  
+**Root Cause:**
+The register flow originally wrote the user’s raw password directly into the database, and login compared the submitted password with a plain string. That means any DB exposure would reveal usable credentials immediately.
 
-**Root Cause:** User input from `req.query.search` is directly interpolated into a raw SQL string using template literals instead of parameterised queries.
+**Reproduction Steps:**
+1. Register a user through `POST /api/auth/register`.
+2. Query the database with `SELECT password FROM users WHERE email = 'test@example.com';`.
+3. Observe whether the stored value is plaintext or a bcrypt hash.
 
-**Reproduction Steps:** 1. Send request: `GET /api/products?search=shirt' OR '1'='1`  
-2. Observe the response data.  
-3. Expected: Returns 0 results or throws an error due to invalid search formatting. Actual: Returns the entire dataset, bypassing application query limits.
+**Affected Users / Impact:**
+Every registered user. A direct database leak would expose all passwords in clear text, and password reuse would let an attacker take over other services.
 
-**Affected Users / Impact:** Data leakage across the entire platform. Attackers can read sensitive tables, drop databases, or manipulate tables arbitrarily.
-
-**Fix Plan:** Refactor the query to use native PostgreSQL parameterised placeholders (`$1`).
-
----
-
-### Bug 2: Plaintext Passwords in Database
-
-**Severity:** CRITICAL  
-**File:** `src/controllers/authController.js`  
-**Line:** ~18 & ~55  
-
-**Root Cause:** User registration stores the raw `password` string directly into the database. Login attempts use standard string equality (`WHERE password = $2`).
-
-**Reproduction Steps:** 1. Register a user via `POST /api/auth/register`.  
-2. Open database client and run: `SELECT password FROM users WHERE email = 'test@test.com';`  
-3. Observe raw text passwords visible to anyone with database read access.
-
-**Affected Users / Impact:** Total catastrophic credential exposure. If the DB is ever leaked, all user passwords are stolen instantly.
-
-**Fix Plan:** Integrate `bcrypt` with 12 salt rounds to hash passwords upon registration and utilize `bcrypt.compare()` during user login.
+**Fix:**
+Passwords are now hashed with bcrypt before insertion, and login uses `bcrypt.compare`. The hashing cost is set to 12 rounds in the controller. The seed generator also emits bcrypt-compatible hashes so seeded data matches runtime auth.
 
 ---
 
-### Bug 3: Non-Atomic Coupon Validation (Double Discount)
+### Bug 2: SQL Injection in Product Search
 
-**Severity:** HIGH  
-**File:** `src/controllers/cartController.js`  
-**Line:** ~112  
+**Severity:** CRITICAL
+**File:** [src/controllers/product.controller.js](src/controllers/product.controller.js#L1)
+**Line:** around 12 to 17 in the original buggy version
 
-**Root Cause:** The validation checks if a coupon is used (`SELECT used FROM coupons`), and then marks it used later via a separate `UPDATE` statement. Under concurrent load, multiple requests read `used = false` before the first update writes to disk.
+**Root Cause:**
+The search term was interpolated directly into a SQL string. That allowed attacker-controlled input to change the query structure instead of staying a literal value.
 
-**Reproduction Steps:** 1. Send multiple concurrent `POST /api/cart/checkout` requests utilizing the code `SAVE50`.  
-2. Look at the database: coupon code has been used multiple times despite a single-use rule.
+**Reproduction Steps:**
+1. Send `GET /api/products?search=shirt' OR '1'='1`.
+2. If vulnerable, the endpoint returns all products or unexpected rows.
+3. Try a UNION-style payload to confirm the query is injectable.
 
-**Affected Users / Impact:** Severe financial loss. Discount codes intended for limited releases can be completely exploited and drained by the public.
+**Affected Users / Impact:**
+Any user who hits the search bar. This can expose the product table, the users table, or any readable data accessible through the database account.
 
-**Fix Plan:** Consolidate the check and the reservation into an atomic operation using:  
-`UPDATE coupons SET used = true WHERE code = $1 AND used = false RETURNING *;`
-
----
-
-### Bug 4: Non-Transactional Stock Decrement (Negative Stock)
-
-**Severity:** HIGH  
-**File:** `src/controllers/cartController.js`  
-**Line:** ~145  
-
-**Root Cause:** Inventory decrement calculations are executed without database isolation wrappers (`BEGIN / COMMIT`) and do not ensure that stock levels remain above zero at the database constraint layer.
-
-**Reproduction Steps:** 1. Purchase a product with limited quantity concurrently.  
-2. Observe product stock counts dropping past zero into negative integers.
-
-**Affected Users / Impact:** Inaccurate product inventory tracking resulting in severe over-selling, broken fulfillment workflows, and frustrated customers.
-
-**Fix Plan:** Wrap order actions inside a dedicated transaction pool client and append `AND stock >= $1` directly inside the inventory update query.
+**Fix:**
+The search query now uses `ILIKE $1` with a parameterized `%${search}%` value. The database driver escapes the value, so payloads stay literal text.
 
 ---
 
-### Bug 5: N+1 Query Architecture in Order History
+### Bug 3: Double Discount / Coupon Reuse
 
-**Severity:** MEDIUM  
-**File:** `src/controllers/orderController.js`  
-**Line:** ~88  
+**Severity:** HIGH
+**File:** [src/controllers/checkout.controller.js](src/controllers/checkout.controller.js#L1)
+**Line:** around 52 to 80 in the current implementation, corresponding to the coupon path
 
-**Root Cause:** The route queries the user's order records, then iterates over every individual order item row using a standard JavaScript array loop to fetch product details via isolated database requests.
+**Root Cause:**
+The coupon check and the “mark as used” step must be atomic. If those actions are separated or not locked, two concurrent checkout requests can both see the same coupon as unused and both apply it.
 
-**Reproduction Steps:** 1. Populated a test account with 200 order line items.  
-2. Hit `GET /api/orders/history`.  
-3. Log output registers 201 individual queries taking upwards of 14 seconds to load.
+**Reproduction Steps:**
+1. Start two checkout requests in parallel using the same coupon code.
+2. Observe whether both requests get the discount.
+3. The second request should fail with `400` once the coupon is consumed.
 
-**Affected Users / Impact:** Extreme performance degradation. API latency scales linearly with users' shopping volume, bringing database pools to a screeching halt.
+**Affected Users / Impact:**
+All customers using promotional coupons. The business loses revenue whenever one coupon can be applied more than once.
 
-**Fix Plan:** Scrap the iterative loops and construct a consolidated relational database `JOIN` syntax across tables.
+**Fix:**
+Checkout now runs inside a single transaction, locks the coupon row with `FOR UPDATE`, validates `used` and expiry, then updates the coupon as used before committing.
 
 ---
+
+### Bug 4: Stock Never Decrements After Purchase
+
+**Severity:** CRITICAL
+**File:** [src/controllers/checkout.controller.js](src/controllers/checkout.controller.js#L1)
+**Line:** around 90 to 120 in the current implementation, corresponding to the stock update loop
+
+**Root Cause:**
+The purchase flow created the order, but the inventory update either did not execute or was not tied to the same transaction. That means orders could succeed while stock remained unchanged.
+
+**Reproduction Steps:**
+1. Note a product’s stock with `GET /api/products`.
+2. Place a valid order for that product.
+3. Query the product again and compare stock before and after.
+
+**Affected Users / Impact:**
+Every customer ordering inventory-managed products. Overselling becomes possible, inventory reports become unreliable, and manual correction is required.
+
+**Fix:**
+The checkout flow now decrements stock inside the same transaction as the order insert and coupon update. The update includes `AND stock >= $1` so the request fails instead of driving stock negative.
+
+---
+
+### Bug 5: N+1 Query in Order History
+
+**Severity:** HIGH
+**File:** [src/controllers/order.controller.js](src/controllers/order.controller.js#L1)
+**Line:** around 5 to 40 in the original buggy version
+
+**Root Cause:**
+The history endpoint originally fetched orders, then fetched items per order, then fetched product details per item. That creates an N+1 pattern that scales linearly with data size and becomes slow very quickly.
+
+**Reproduction Steps:**
+1. Call `GET /api/orders/history` for a user with multiple orders and items.
+2. Measure query count and response time.
+3. If vulnerable, the request issues many round trips and takes seconds.
+
+**Affected Users / Impact:**
+Any user with a meaningful order history. The endpoint becomes unusable under normal growth and wastes database capacity.
+
+**Fix:**
+The endpoint now uses one joined query across orders, order_items, and products, then groups the rows in memory. That reduces the query count to one round trip for the full page.
 
 ## Verification Table
 
 | Bug | Before | After | Verification Method |
-|-----|--------|-------|---------------------|
-| SQL Injection | Returns all products | Returns 0 results (literal string) | GET /api/products?search=shirt' OR '1'='1 |
-| Plaintext Passwords | Password column: "mypassword" | Password column: "$2b$12$..." | SELECT password FROM users WHERE id=1 |
-| Double Discount | Coupon applied 400 times | 400th attempt returns 400 error | POST /api/cart/checkout × 2 same coupon |
-| Stock Decrement | Stock unchanged after purchase | Stock reduced by quantity purchased | GET /api/products before vs after checkout |
-| N+1 Order History | 14,200ms / 201 queries | 180ms / 2 queries | Profiling middleware output |
+|---|---|---|---|
+| SQL Injection | Search query could be manipulated | Payload is treated as literal text | GET /api/products?search=shirt' OR '1'='1 |
+| Plaintext Passwords | Password stored as raw text | Password stored as bcrypt hash | POST register, then query `users.password` |
+| Double Discount | Same coupon could be reused | Second request returns `400` | Two rapid checkout requests with same coupon |
+| Stock Decrement | Stock unchanged after purchase | Stock reduced by purchased quantity | Compare product stock before and after checkout |
+| N+1 Order History | Many queries and slow response | Single query and faster response | Profile `GET /api/orders/history` |
+
+## Files Updated
+
+- [src/app.js](src/app.js#L1): request profiling middleware added.
+- [src/db/index.js](src/db/index.js#L1): query counting wrapper added.
+- [src/controllers/auth.controller.js](src/controllers/auth.controller.js#L1): bcrypt hashing and compare.
+- [src/controllers/checkout.controller.js](src/controllers/checkout.controller.js#L1): transaction-safe coupon and stock handling.
+- [src/controllers/order.controller.js](src/controllers/order.controller.js#L1): single JOIN order history query.
+- [src/controllers/product.controller.js](src/controllers/product.controller.js#L1): parameterised product search.
+- [scripts/generate_seed.js](scripts/generate_seed.js#L1): bcrypt-hashed seed generation.
+
+## Notes
+
+The repository now reflects the intended Part A fixes. The remaining submission step is to run the app locally, capture the live profile numbers, and replace the expected timings above with the measured values from your own environment before you submit the PR.
